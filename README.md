@@ -19,6 +19,7 @@ The Windows equivalent lives in [EvoWindowsAgentDeploymentScripts](https://githu
 - [Script: InstallEvoAgentDatto.sh (Datto RMM)](#script-installevoagentdattosh-datto-rmm)
   - [Datto component variables](#datto-component-variables)
   - [Datto example component script](#datto-example-component-script)
+- [Custom logo](#custom-logo)
 - [Provisioning](#provisioning)
 - [SecureToken granting](#securetoken-granting)
 - [Upgrades and local packages](#upgrades-and-local-packages)
@@ -57,6 +58,7 @@ Download the latest raw scripts:
 - Local `.pkg` files via `--pkg`, explicit package URLs via `--pkg-url`
 - Deployment token provisioning (preferred since agent 2.5); an already-applied token is not re-sent, a new token re-enrolls
 - Grants a SecureToken after install when admin credentials are provided
+- Installs a custom branding logo from a local PNG or an HTTPS URL (`--logo`, `--logo-only`; see [Custom logo](#custom-logo))
 - Upgrade-safe: `--upgrade` installs only when the available version is newer than what is installed (catalog or local `.pkg`)
 - Pre-flight checks that stop before anything is changed when an install cannot succeed
 - Uninstall with the same safety checks as the agent's own uninstaller
@@ -81,6 +83,8 @@ Packages are resolved from:
 | `--pkg PATH` | Install a local `.pkg` file; skips the catalog download |
 | `--pkg-url URL` | Download and install from an explicit `.pkg` URL instead of the catalog (aliases: `--artifact-url`, `--dmg`) |
 | `--securetoken-only` | Only grant a SecureToken on an already-installed agent (see [SecureToken](#securetoken-granting)) |
+| `--logo PATH\|URL` | Install a custom PNG logo (local path or `https://` URL) along with the agent (see [Custom logo](#custom-logo)) |
+| `--logo-only` | Only install the logo given by `--logo` / `EVO_LOGO`; the agent is not touched |
 | `--uninstall` / `--remove` | Uninstall the Evo macOS Agent |
 | `--help` | Show usage |
 
@@ -99,6 +103,7 @@ These mirror the command-line options and are useful with NinjaOne custom fields
 | Variable | Description | CLI equivalent |
 |----------|-------------|----------------|
 | `EVO_DEPLOYMENT_TOKEN` | Deployment token from portal | `--deployment-token` |
+| `EVO_LOGO` | Custom logo: local PNG path or `https://` URL | `--logo` |
 | `ADMIN_USERNAME` | Existing admin that already holds a SecureToken | *(environment only)* |
 | `ADMIN_PASSWORD` | That admin's password | *(environment only)* |
 | `EVO_SECURETOKEN_WAIT_SECONDS` | How long to wait for the agent to be provisioned before the SecureToken grant gives up (default: `180`) | *(environment only)* |
@@ -175,6 +180,8 @@ Create these on the **Install Evo Agent [MAC]** component:
 | `EVO_UPGRADE_NOW` | Boolean | `False` | Upgrade only if the available version is newer |
 | `EVO_REMOVE_NOW` | Boolean | `False` | Uninstall the agent |
 | `EVO_SECURETOKEN_NOW` | Boolean | `False` | Only grant a SecureToken on an installed agent |
+| `EVO_LOGO` | String | *(empty)* | Optional custom logo: local PNG path or `https://` URL (see [Custom logo](#custom-logo)) |
+| `EVO_LOGO_ONLY` | Boolean | `False` | Only install the logo given by `EVO_LOGO`; the agent is not touched |
 | `EVO_PKG_PATH` | String | *(empty)* | Optional local `.pkg` path (skips catalog download) |
 | `ADMIN_USERNAME` | String | *(empty)* | Existing SecureToken-holding admin (optional) |
 | `ADMIN_PASSWORD` | String | *(empty)* | That admin's password (optional; store it as securely as Datto allows) |
@@ -209,6 +216,39 @@ Place the package on the Mac first (e.g. `/tmp/EvoMacAgent-2.1.7.9.pkg`), then s
 |----------|--------|
 | `EVO_DEPLOYMENT_TOKEN` | your token |
 | `EVO_PKG_PATH` | `/tmp/EvoMacAgent-2.1.7.9.pkg` |
+
+---
+
+## Custom logo
+
+The agent shows a logo in the login window, the MFA prompts and the sudo prompts. By default that is the Evo logo. To show your own, give the script a PNG:
+
+```bash
+sudo ./InstallEvoAgent.sh --deployment-token "TKN" --logo /tmp/company-logo.png
+sudo ./InstallEvoAgent.sh --deployment-token "TKN" --logo https://example.com/company-logo.png
+sudo ./InstallEvoAgent.sh --logo-only --logo /tmp/company-logo.png     # logo only, agent untouched
+```
+
+Datto: set `EVO_LOGO`, and `EVO_LOGO_ONLY` = `True` to install only the logo.
+
+The script installs the file as `/Library/Application Support/Evo/branding/logo.png` (`root:wheel`, mode `644`), which is where the agent looks for it. If the file is missing or unreadable, the agent falls back to the Evo logo.
+
+| Requirement | Detail |
+|-------------|--------|
+| Source | A local path, or an `https://` URL (plain `http://` is refused) |
+| Format | PNG. The script checks the file signature, not the extension |
+| Size | At most 5 MB |
+| Shape | Square. Other shapes are not stretched or cropped but letterboxed inside a square, so they appear smaller |
+| Resolution | 240x240 px or larger is recommended. The agent draws it at 64-80 pt, so 3x that stays sharp on Retina displays |
+| Background | Transparent works best. Some prompts add a soft drop shadow |
+
+Behavior:
+
+- The logo is installed after the agent and applied on every run, so re-running with a new logo replaces the old one. It is also applied when `--upgrade` finds the agent already up to date.
+- A logo that cannot be fetched or fails validation logs a warning and **never fails the agent install**. In `--logo-only` mode it fails the run (exit code 3), because the logo is all that run does.
+- An existing logo is only replaced by a valid new one.
+- The agent reads the logo when a window or prompt opens, so a new logo shows up the next time one appears. The login window may need a fresh login session.
+- `--uninstall` removes the logo and the `branding` folder.
 
 ---
 
@@ -256,7 +296,7 @@ sysadminctl -secureTokenStatus _evoAdmin
 2. Has the Helper restore the login authorization rules (and removes PAM integration, scripts and the hidden admin). Without a working Helper, the `authenticate` and `system.login.console` rules are reset directly — but only when they still reference Evo, so other vendors' login components are left untouched.
 3. **Refuses to delete the login plugins while the authorization rules still reference them**, because that would leave the Mac unable to log in. The manual recovery commands are printed instead.
 4. Removes the plugins, apps, Helper, LaunchDaemon/LaunchAgent plists, the `_evoAdmin` account and `evo-config.json`.
-5. Removes the files the deployment scripts themselves created (token fingerprint, SecureToken marker) and the package receipt.
+5. Removes the files the deployment scripts themselves created (token fingerprint, SecureToken marker, branding logo) and the package receipt.
 6. Verifies that nothing is left and lists any remaining components (exit code 7).
 
 ---
