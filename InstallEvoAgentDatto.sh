@@ -12,6 +12,8 @@
 #   * --beta               release channel switch
 #   * --api-override-url --beacon-override-url   Evo API hostname override (staging / Proxmox labs)
 #   * Catalog-driven .pkg lookup with SHA-256 verification
+#   * --logo PATH|URL      install a custom PNG as the agent's branding logo;
+#                          --logo-only does that without touching the agent
 #   * Local .pkg via --pkg PATH, or a .pkg URL via --pkg-url
 #     (legacy .dmg artifacts are still accepted, but .pkg is the supported format)
 #
@@ -23,6 +25,8 @@
 #   EVO_UPGRADE_NOW=true          like --upgrade
 #   EVO_REMOVE_NOW=true           like --uninstall / --remove
 #   EVO_SECURETOKEN_NOW=true      like --securetoken-only
+#   EVO_LOGO                      like --logo (PNG path or HTTPS URL)
+#   EVO_LOGO_ONLY=true            like --logo-only
 #   EVO_PKG_PATH                  local .pkg on disk (skips catalog download; legacy .dmg accepted)
 #   ADMIN_USERNAME                existing admin that already holds a SecureToken
 #   ADMIN_PASSWORD                that admin's password
@@ -82,6 +86,7 @@ if is_true "${EVO_UPGRADE_NOW:-}"; then DO_UPGRADE=true; fi
 ACTION="install"
 if is_true "${EVO_SECURETOKEN_NOW:-}"; then ACTION="securetoken"; fi
 if is_true "${EVO_REMOVE_NOW:-}"; then ACTION="uninstall"; fi
+if is_true "${EVO_LOGO_ONLY:-}"; then ACTION="logo"; fi
 
 ARTIFACT_URL=""
 # Filled by ensure_work_dir() under a root-only mktemp.
@@ -96,6 +101,7 @@ DEPLOY_ENV="$(trim "${EVO_DEPLOY_ENV:-${EVO_ENV:-}}")"
 DEPLOY_ENV="${DEPLOY_ENV:-production}"
 API_OVERRIDE_URL="$(trim "${EVO_OVERRIDE_API_HOSTNAME:-}")"
 BEACON_OVERRIDE_URL="$(trim "${EVO_OVERRIDE_BEACON_HOSTNAME:-}")"
+LOGO_SOURCE="$(trim "${EVO_LOGO:-}")"
 # The username is trimmed; the password is used exactly as given.
 if [ -n "${ADMIN_USERNAME:-}" ]; then ADMIN_USERNAME="$(trim "$ADMIN_USERNAME")"; fi
 SECURETOKEN_WAIT="$(trim "${EVO_SECURETOKEN_WAIT_SECONDS:-180}")"
@@ -143,6 +149,10 @@ HIDDEN_ADMIN="_evoAdmin"
 ROOT_EVO_DIR="/var/root/.evo"
 API_OVERRIDE_JSON="${ROOT_EVO_DIR}/evo-api-override.json"
 API_OVERRIDE_JSON_SYSTEM="${EVO_SUPPORT_DIR}/evo-api-override.json"
+# Read by the agent for the login window, MFA and sudo prompts.
+LOGO_DIR="${EVO_SUPPORT_DIR}/branding"
+LOGO_FILE="${LOGO_DIR}/logo.png"
+LOGO_MAX_BYTES=5242880
 TOKEN_FINGERPRINT_FILE="${ROOT_EVO_DIR}/evo-deployment-token.sha256"
 SEED_FILE="/private/tmp/evo-seed.json"
 # Written by the manual installer UI. postinstall gives it top priority and ignores
@@ -227,6 +237,14 @@ Local package (main scenario for testing):
   sudo ./InstallEvoAgentDatto.sh --pkg /path/to/EvoLogin.pkg       # install a local pkg, skip download
   sudo ./InstallEvoAgentDatto.sh --pkg-url https://.../file.pkg    # explicit pkg URL instead of the catalog
   (Legacy: a .dmg containing the pkg is still accepted by --pkg / --pkg-url.)
+
+Branding logo (shown in the login window, MFA and sudo prompts):
+  sudo ./InstallEvoAgentDatto.sh --logo /path/to/logo.png               # install with the agent (local path)
+  sudo ./InstallEvoAgentDatto.sh --logo https://.../logo.png            # same, from an HTTPS URL
+  sudo ./InstallEvoAgentDatto.sh --logo-only --logo PATH|URL            # install just the logo, no agent changes
+  Installed as /Library/Application Support/Evo/branding/logo.png. PNG only, max 5 MB,
+  square and at least 240x240 px recommended. A bad logo logs a warning and never fails an
+  agent install; it does fail --logo-only. Environment: EVO_LOGO, EVO_LOGO_ONLY=true
 
 Uninstall:
   sudo ./InstallEvoAgentDatto.sh --uninstall           # alias: --remove
@@ -736,6 +754,95 @@ confirm_enrollment() {
     fi
 }
 
+# --- Branding logo ---
+
+# Validate the logo at $1 (non-empty, size cap, PNG signature); warn on odd dimensions.
+validate_logo() {
+    local file="$1" size sig w h
+    size=$(wc -c < "$file" | tr -d ' ')
+    if [ -z "$size" ] || [ "$size" -eq 0 ]; then
+        log_err "Logo file is empty."
+        return 1
+    fi
+    if [ "$size" -gt "$LOGO_MAX_BYTES" ]; then
+        log_err "Logo is ${size} bytes; the limit is ${LOGO_MAX_BYTES}."
+        return 1
+    fi
+    sig=$(head -c 8 "$file" | od -An -tx1 | tr -d ' \n')
+    if [ "$sig" != "89504e470d0a1a0a" ]; then
+        log_err "Logo is not a PNG file (bad signature)."
+        return 1
+    fi
+    w=$(sips -g pixelWidth "$file" 2>/dev/null | awk '/pixelWidth/ {print $2}')
+    h=$(sips -g pixelHeight "$file" 2>/dev/null | awk '/pixelHeight/ {print $2}')
+    if [ -n "$w" ] && [ -n "$h" ]; then
+        if [ "$w" -ne "$h" ]; then
+            log_warn "Logo is ${w}x${h}, not square; the agent will letterbox it."
+        elif [ "$w" -lt 240 ]; then
+            log_warn "Logo is ${w}x${h}; 240x240 or larger keeps it sharp on Retina displays."
+        fi
+    fi
+    return 0
+}
+
+# Fetch (HTTPS URL) or copy (local path) $LOGO_SOURCE to $1.
+fetch_logo() {
+    local dest="$1"
+    case "$LOGO_SOURCE" in
+        https://*)
+            if ! curl -fL --proto '=https' --proto-redir '=https' --tlsv1.2 \
+                    -sS --max-filesize "$LOGO_MAX_BYTES" --retry 3 --retry-delay 5 \
+                    -o "$dest" "$LOGO_SOURCE"; then
+                log_err "Could not download the logo."
+                return 1
+            fi
+            ;;
+        http://*)
+            log_err "Refusing non-HTTPS logo URL."
+            return 1
+            ;;
+        *)
+            if [ ! -f "$LOGO_SOURCE" ]; then
+                log_err "Logo file not found: $LOGO_SOURCE"
+                return 1
+            fi
+            if ! cp "$LOGO_SOURCE" "$dest"; then
+                log_err "Could not read the logo file: $LOGO_SOURCE"
+                return 1
+            fi
+            ;;
+    esac
+}
+
+# Install the logo the agent reads from $LOGO_FILE. Returns 1 on failure; the caller decides
+# whether that is fatal. Does nothing when no logo was requested.
+install_logo() {
+    [ -n "$LOGO_SOURCE" ] || return 0
+    local tmp staged
+    ensure_work_dir
+    tmp="$WORK_DIR/logo.png"
+    fetch_logo "$tmp" || return 1
+    validate_logo "$tmp" || return 1
+    mkdir -p "$LOGO_DIR" || { log_err "Could not create $LOGO_DIR"; return 1; }
+    chown root:wheel "$LOGO_DIR" && chmod 755 "$LOGO_DIR" || true
+    staged="${LOGO_FILE}.new"
+    if ! install -m 644 -o root -g wheel "$tmp" "$staged" || ! mv -f "$staged" "$LOGO_FILE"; then
+        rm -f "$staged" 2>/dev/null || true
+        log_err "Could not write $LOGO_FILE"
+        return 1
+    fi
+    log_ok "Branding logo installed: $LOGO_FILE"
+}
+
+logo_only() {
+    require_root
+    if [ -z "$LOGO_SOURCE" ]; then
+        log_err "Logo-only mode needs --logo PATH|URL (or EVO_LOGO)."
+        exit "$EXIT_USAGE"
+    fi
+    install_logo || exit "$EXIT_ARTIFACT"
+}
+
 install_app() {
     require_root
     CLEAN_TOKEN_FILES=true
@@ -764,6 +871,7 @@ install_app() {
             echo "Installed version $installed; package version unknown (local pkg / explicit URL), installing it anyway."
         elif ! version_lt "$installed" "$REMOTE_VERSION"; then
             log_ok "Already up to date (installed $installed >= catalog $REMOTE_VERSION). Skipping."
+            install_logo || log_warn "Branding logo not installed (see above); the agent is unaffected."
             exit 0
         else
             echo "Upgrade: $installed -> $REMOTE_VERSION"
@@ -790,6 +898,7 @@ install_app() {
     export EVO_DEPLOY_ENV="$DEPLOY_ENV"
 
     install_artifact_file "$artifact"
+    install_logo || log_warn "Branding logo not installed (see above); the agent is unaffected."
     confirm_enrollment
     run_securetoken_bootstrap
     log_ok "Installation complete."
@@ -1103,6 +1212,8 @@ remove_deployment_leftovers() {
         fi
     done
     rm -rf "$INSTALL_STATE_DIR" 2>/dev/null || true
+    if [ -e "$LOGO_FILE" ] && rm -f "$LOGO_FILE"; then u_info "removed $LOGO_FILE"; fi
+    rmdir "$LOGO_DIR" 2>/dev/null || true
     rmdir "$EVO_SUPPORT_DIR" 2>/dev/null || true
 }
 
@@ -1171,6 +1282,11 @@ while [ $# -gt 0 ]; do
         --uninstall|--remove) ACTION="uninstall"; shift ;;
         --install) ACTION="install"; shift ;;
         --securetoken-only) ACTION="securetoken"; shift ;;
+        --logo-only) ACTION="logo"; shift ;;
+        --logo)
+            LOGO_SOURCE="$(trim "${2:-}")"
+            [ -n "$LOGO_SOURCE" ] || { log_err "--logo requires a PNG path or HTTPS URL"; exit "$EXIT_USAGE"; }
+            shift 2 ;;
         --deployment-token)
             DEPLOYMENT_TOKEN="$(trim "${2:-}")"
             [ -n "$DEPLOYMENT_TOKEN" ] || { log_err "--deployment-token requires a value"; exit "$EXIT_USAGE"; }
@@ -1213,6 +1329,12 @@ if [ "$ACTION" = "install" ]; then
     if [ -n "$DEPLOYMENT_TOKEN" ]; then echo "Deployment token: provided (evoEnv=${DEPLOY_ENV})"; fi
     if [ -n "$API_OVERRIDE_URL" ]; then echo "API override: ${API_OVERRIDE_URL}"; fi
     if [ -n "$BEACON_OVERRIDE_URL" ]; then echo "Beacon override: ${BEACON_OVERRIDE_URL}"; fi
+    if [ -n "$LOGO_SOURCE" ]; then
+        case "$LOGO_SOURCE" in
+            https://*) echo "Branding logo: HTTPS URL" ;;
+            *) echo "Branding logo: ${LOGO_SOURCE}" ;;
+        esac
+    fi
     if securetoken_requested; then echo "SecureToken grant: requested (holder: ${ADMIN_USERNAME:-<missing>})"; fi
 fi
 echo "-------------------------------------"
@@ -1220,5 +1342,6 @@ echo "-------------------------------------"
 case "$ACTION" in
     uninstall) uninstall_app ;;
     securetoken) securetoken_only ;;
+    logo) logo_only ;;
     *) install_app ;;
 esac
